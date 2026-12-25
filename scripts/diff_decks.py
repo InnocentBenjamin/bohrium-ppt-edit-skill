@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Before/after对照 for an edit (stdlib only): compare two decks slide by
-slide — titles, shape texts (incl. table cells), notes. Slides are aligned
+slide — titles, shape texts (incl. table cells), notes, AND a full-element
+fingerprint (chart cached values/titles, picture bytes, background, shape
+geometry/names, run fonts) so a chart/font/background/geometry change can
+never masquerade as "unchanged". Slides are aligned
 by title sequence (difflib), so inserting/deleting/moving a slide does not
 make every following slide look changed; matched slides with identical
 texts+notes are reported "unchanged", which is the machine-checkable proof
@@ -15,16 +18,23 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _common import dump_json, slide_texts
 
 def _pair(b, a):
-    if b["texts"] == a["texts"] and b["notes"] == a["notes"]:
+    from collections import Counter
+    if b["texts"] == a["texts"] and b["notes"] == a["notes"] and \
+            b.get("fingerprint") == a.get("fingerprint"):
         return {"before_slide": b["slide"], "after_slide": a["slide"],
                 "status": "unchanged", "title": a["title"],
-                "moved": b["slide"] != a["slide"]}
+                "moved": b["slide"] != a["slide"],
+                "fingerprint": a.get("fingerprint")}
+    removed = list((Counter(b["texts"]) - Counter(a["texts"])).elements())
+    added = list((Counter(a["texts"]) - Counter(b["texts"])).elements())
     return {"before_slide": b["slide"], "after_slide": a["slide"],
             "status": "changed", "before_title": b["title"],
             "after_title": a["title"],
-            "removed_texts": [t for t in b["texts"] if t not in a["texts"]][:10],
-            "added_texts": [t for t in a["texts"] if t not in b["texts"]][:10],
-            "notes_changed": b["notes"] != a["notes"]}
+            "removed_texts": removed, "added_texts": added,
+            "notes_changed": b["notes"] != a["notes"],
+            "charts_changed": b.get("charts") != a.get("charts"),
+            "fingerprint_before": b.get("fingerprint"),
+            "fingerprint_after": a.get("fingerprint")}
 
 def diff(before_path, after_path):
     before, after = slide_texts(before_path), slide_texts(after_path)
@@ -66,7 +76,34 @@ def self_test():
     try:
         from pptx import Presentation
     except ImportError:
-        print("SKIP self-test: python-pptx not installed (diff is stdlib)")
+        from run_pipeline import generate_stdlib, edit_stdlib
+        spec = {"style": {"body_font": "Microsoft YaHei",
+                          "title_font": "Microsoft YaHei",
+                          "page_numbers": False},
+                "slides": [
+                    {"layout": "title_content", "title": "甲", "bullets": ["a"]},
+                    {"layout": "title_only", "title": "图",
+                     "chart": {"type": "column", "categories": ["x"],
+                               "series": [{"name": "s", "values": [1.0]}]}},
+                    {"layout": "title_content", "title": "丁", "bullets": ["d"]}]}
+        with tempfile.TemporaryDirectory() as d:
+            b, a = os.path.join(d, "b.pptx"), os.path.join(d, "a.pptx")
+            generate_stdlib(spec, b)
+            # chart-only change must NOT read as unchanged
+            edit_stdlib(b, {"ops": [{"op": "update_chart",
+                                     "title_contains": "图",
+                                     "categories": ["x"],
+                                     "series": [{"name": "s",
+                                                 "values": [9.0]}]}]}, a)
+            r = diff(b, a)
+            by_title = {p.get("title") or p.get("after_title"): p
+                        for p in r["per_slide"]}
+            assert by_title["甲"]["status"] == "unchanged", r
+            assert by_title["图"]["status"] == "changed" and \
+                by_title["图"]["charts_changed"], r
+            assert r["unchanged_slides"] == 2, r
+        print("self-test OK (diff stdlib: fingerprint catches chart-only "
+              "change, untouched slides proven unchanged)")
         return 0
     with tempfile.TemporaryDirectory() as d:
         def make(path, titles):

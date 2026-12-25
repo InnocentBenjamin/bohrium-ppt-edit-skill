@@ -92,7 +92,19 @@ def self_test():
     try:
         from pptx import Presentation
     except ImportError:
-        print("SKIP self-test: python-pptx not installed (inspect is stdlib)")
+        from run_pipeline import generate_stdlib
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "t.pptx")
+            generate_stdlib({"style": {"body_font": "Microsoft YaHei"},
+                             "slides": [{"layout": "title_content",
+                                         "title": "结果 Results",
+                                         "bullets": ["要点一"],
+                                         "notes": "备注 note"}]}, p)
+            r = inspect(p)
+            assert r["slide_count"] == 1 and \
+                r["slides"][0]["title"] == "结果 Results", r
+            assert "备注" in r["slides"][0]["notes"]
+        print("self-test OK (inspect stdlib deck: title/notes/layouts)")
         return 0
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "t.pptx")

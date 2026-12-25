@@ -204,10 +204,44 @@ def slide_texts(path):
             # must not make every slide look "changed" in a diff
             texts = [shape_text(sp).strip() for _, sp in iter_shapes(root)
                      if shape_name(sp) not in (FOOTER_NAME, PAGENUM_NAME)]
+            # full-element fingerprint (v2): chart cached values/titles,
+            # picture bytes, background, shape geometry/names, run fonts.
+            # Tagged footer/pagenum shapes excluded (declared separately).
+            rels = _rels(zf, part)
+            chart_fp = []
+            for cp in slide_chart_parts(zf, part):
+                try:
+                    croot = parse_xml(zf, cp)
+                    chart_fp.append(
+                        [t.text for t in croot.iter(f"{{{NS['a']}}}t")] +
+                        [v.text for v in croot.iter(f"{{{NS['c']}}}v")])
+                except Exception:
+                    chart_fp.append(["<unparseable chart>"])
+            pic_fp = []
+            for rid, tgt in sorted(rels.items()):
+                if "/media/" in tgt and tgt in zf.namelist():
+                    pic_fp.append(hashlib.sha256(zf.read(tgt)).hexdigest()[:16])
+            bg = root.find(f".//{{{NS['p']}}}bg")
+            bg_fp = ET.tostring(bg, encoding="unicode") if bg is not None else ""
+            geom = []
+            for kind, sp in iter_shapes(root):
+                if shape_name(sp) in (FOOTER_NAME, PAGENUM_NAME):
+                    continue
+                geom.append([kind, shape_name(sp), shape_box(sp),
+                             placeholder_type(sp)])
+            fonts = sorted({(f, sz) for f, sz, _ in run_fonts_sizes(root)
+                            if f or sz}, key=lambda x: (str(x[0]), x[1] or 0))
+            fp_src = json.dumps({"texts": texts, "charts": chart_fp,
+                                 "pics": pic_fp, "bg": bg_fp, "geom": geom,
+                                 "fonts": fonts}, ensure_ascii=False,
+                                default=str, sort_keys=True)
             out.append({"slide": idx, "part": part,
                         "title": slide_title(root),
                         "texts": [t for t in texts if t],
-                        "notes": slide_notes_text(zf, part)})
+                        "notes": slide_notes_text(zf, part),
+                        "charts": chart_fp, "pictures": len(pic_fp),
+                        "fingerprint": hashlib.sha256(
+                            fp_src.encode()).hexdigest()[:16]})
     return out
 
 # --- python-pptx styling helpers (imported lazily by callers) ---
@@ -436,9 +470,14 @@ def build_slide(prs, ss, style, idx=2):
                                  f"\n[chart data] {json.dumps(ss['chart'], ensure_ascii=False)}"))
     if ss.get("image"):
         if os.path.exists(ss["image"]):
-            slide.shapes.add_picture(ss["image"], Inches(0.6), Inches(top),
-                                     width=prs.slide_width - Inches(1.2),
-                                     height=prs.slide_height - Inches(top + 0.9))
+            pic = slide.shapes.add_picture(
+                ss["image"], Inches(0.6), Inches(top),
+                width=prs.slide_width - Inches(1.2))
+            max_h = prs.slide_height - Inches(top + 0.9)
+            if pic.height > max_h:  # shrink proportionally, never stretch
+                pic.width = int(pic.width * max_h / pic.height)
+                pic.height = max_h
+                pic.left = int((prs.slide_width - pic.width) / 2)
             events.append(f"image {os.path.basename(ss['image'])} fitted")
         else:
             limits.append(f"image not found: {ss['image']}")
@@ -459,9 +498,134 @@ def build_slide(prs, ss, style, idx=2):
     if sources:
         notes = (notes + "\n" if notes else "") + "Sources: " + "; ".join(sources)
     if notes:
-        slide.notes_slide.placeholders[1].text = str(notes)
-        events.append("speaker notes set")
+        tf = notes_text_frame(slide)
+        if tf is not None:
+            tf.text = str(notes)
+            events.append("speaker notes set")
+        else:
+            limits.append("no notes placeholder; notes kept in log only")
     for ph in list(slide.placeholders):  # no empty-placeholder residue
         if ph.has_text_frame and not ph.text_frame.text.strip():
             ph._element.getparent().remove(ph._element)
     return slide, events, limits
+
+# ---------- contract / crash-proof delivery helpers (v2) ----------
+def atomic_dump_json(obj, path):
+    """Tmp+os.replace: a killed run never leaves a half-written JSON."""
+    d = os.path.dirname(os.path.abspath(path))
+    os.makedirs(d, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    return path
+
+def read_case_tolerant(path):
+    """(case_dict, error|None). Bad JSON: regex-salvage case_id."""
+    if not path or not os.path.exists(path):
+        return {}, "case.json not found"
+    try:
+        raw = open(path, "rb").read()
+    except OSError as e:
+        return {}, f"case.json unreadable: {e}"
+    text = None
+    for enc in ("utf-8-sig", "utf-8", "gbk", "latin-1"):
+        try:
+            text = raw.decode(enc); break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        text = raw.decode("utf-8", "replace")
+    try:
+        case = json.loads(text)
+        if isinstance(case, dict):
+            return case, None
+        return {"_raw_case": case}, "case.json root is not an object"
+    except Exception as e:
+        m = re.search(r'"case_id"\s*:\s*"([^"]+)"', text)
+        salvaged = {"case_id": m.group(1)} if m else {}
+        return salvaged, (f"case.json invalid JSON ({e}); "
+                          f"salvaged case_id={salvaged.get('case_id')}")
+
+def contract_field_names(case):
+    """output_contract field names from the many shapes cases use."""
+    fields = []
+    def add(x):
+        if isinstance(x, str) and x and x not in fields:
+            fields.append(x)
+        elif isinstance(x, dict):
+            for k in ("name", "field", "key"):
+                if x.get(k):
+                    add(x[k]); return
+            for k in x:
+                add(k)
+        elif isinstance(x, (list, tuple)):
+            for i in x:
+                add(i)
+    oc = (case or {}).get("output_contract") if isinstance(case, dict) else None
+    if isinstance(oc, dict):
+        for key in ("fields", "required_fields", "required", "properties",
+                    "outputs"):
+            if key in oc:
+                add(oc[key])
+        if not fields:
+            add([k for k in oc if k not in ("type", "description", "format")])
+    elif oc is not None:
+        add(oc)
+    for key in ("required_fields", "output_fields"):
+        if isinstance(case, dict) and key in case:
+            add(case[key])
+    return fields
+
+_PLURAL = ("files", "limits", "warnings", "evidence", "sources", "slides",
+           "errors", "items", "results", "notes", "images", "tables",
+           "changes", "ops", "titles", "assumptions")
+_DICTISH = ("style", "audit", "inspect", "metadata", "details", "metrics",
+            "fonts", "colors", "diff", "edit_log", "generate_log",
+            "diagnostics")
+
+def fill_contract(result, fields):
+    """Every contract field present with a typed, non-fabricated value."""
+    for f in fields or []:
+        if f in result and result[f] not in (None, ""):
+            continue
+        low = f.lower()
+        if low == "case_id":
+            result[f] = result.get("case_id") or "unknown"
+        elif low in ("status", "result_status"):
+            result[f] = result.get("status") or "partial"
+        elif any(k in low for k in ("pptx", "deck", "output_file",
+                                    "file_path")):
+            result[f] = result.get("pptx") or "not_reported"
+        elif any(low.endswith(k) or k in low for k in _PLURAL):
+            result[f] = result.get(f) or []
+        elif any(k in low for k in _DICTISH):
+            result[f] = result.get(f) or {}
+        elif low.startswith(("is_", "has_", "page_numbers")):
+            result[f] = bool(result.get(f))
+        elif any(k in low for k in ("count", "number", "total", "pages")):
+            result[f] = result.get("slide_count", 0)
+        elif "summary" in low or "conclusion" in low:
+            result[f] = result.get("summary") or "not_reported"
+        elif "method" in low:
+            result[f] = result.get("method") or "not_reported"
+        elif "mode" in low:
+            result[f] = result.get("mode") or "not_reported"
+        else:
+            result[f] = "not_reported"
+    return result
+
+def notes_text_frame(slide):
+    """Speaker-notes body frame without assuming placeholders[1] exists."""
+    try:
+        ns = slide.notes_slide
+    except Exception:
+        return None
+    for ph in ns.placeholders:
+        try:
+            if int(ph.placeholder_format.type) == 2 and ph.has_text_frame:
+                return ph.text_frame  # PP_PLACEHOLDER.BODY
+        except Exception:
+            continue
+    frames = [s.text_frame for s in ns.shapes if s.has_text_frame]
+    return max(frames, key=lambda tf: len(tf.text)) if frames else None

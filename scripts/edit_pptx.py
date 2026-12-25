@@ -33,12 +33,13 @@ Safety/reliability:
 - --dry-run prints the validated plan and writes nothing.
 Writes <out>.edit.json (before/after titles, per-op log, hashes, limits).
 Usage: edit_pptx.py --deck in.pptx --spec edit.json --out out.pptx [--dry-run]
-       | --self-test. Exit 2 = python-pptx missing (nothing written)."""
+       | --self-test. python-pptx missing -> pure stdlib OOXML engine
+(run_pipeline.edit_stdlib), same ops/log; never exit-2-and-give-up."""
 import argparse, copy, json, os, re, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _common import (add_chart_shape, add_table_shape, build_slide, chart_data,
-                     dump_json, fill_text_frame, refresh_footer, rgb, set_run,
-                     sha256_file)
+                     dump_json, fill_text_frame, notes_text_frame,
+                     refresh_footer, rgb, set_run, sha256_file)
 
 KNOWN_OPS = {"add_slide", "delete_slide", "duplicate_slide", "move_slide",
              "replace_text", "set_title", "set_bullets", "append_bullets",
@@ -100,13 +101,18 @@ def preflight(ops, titles, applied):
                                    "set_font", "set_background", "set_footer")
         n = _resolve(op, sim) if (needs_slide or op.get("slide")
                                   or op.get("title_contains")) else None
-        if needs_slide and n is None:
+        targeted = bool(op.get("title_contains")) or \
+            (op.get("slide") is not None and kind != "add_slide")
+        if (needs_slide or targeted) and n is None:
+            # CRITICAL: a targeted replace_text/set_font/set_background whose
+            # title_contains misses must abort, never fall back to all slides
             errors.append(f"{label}: slide target unresolvable "
                           f"(deck has {len(sim)} slides, titles={sim})")
             continue
         if kind == "add_slide":
-            at = op.get("at") or (op["after_slide"] + 1
-                                  if op.get("after_slide") else len(sim) + 1)
+            at = op.get("at") if op.get("at") is not None else \
+                (op["after_slide"] + 1 if op.get("after_slide") is not None
+                 else len(sim) + 1)
             if not 1 <= at <= len(sim) + 1:
                 errors.append(f"{label}: at={at} out of range")
                 continue
@@ -117,7 +123,7 @@ def preflight(ops, titles, applied):
                 continue
             sim.pop(n - 1)
         elif kind == "duplicate_slide":
-            at = op.get("at", n + 1)
+            at = op.get("at") if op.get("at") is not None else n + 1
             if not 1 <= at <= len(sim) + 1:
                 errors.append(f"{label}: at={at} out of range")
                 continue
@@ -178,9 +184,9 @@ def _duplicate_slide(prs, idx):
             if val in rid_map:
                 el.set(attr, rid_map[val])
     if source.has_notes_slide:
-        text = source.notes_slide.placeholders[1].text
-        if text.strip():
-            blank.notes_slide.placeholders[1].text = text
+        src_tf, dst_tf = notes_text_frame(source), notes_text_frame(blank)
+        if src_tf is not None and dst_tf is not None and src_tf.text.strip():
+            dst_tf.text = src_tf.text
     return blank
 
 def _find_shape(slide, op):
@@ -218,6 +224,7 @@ def _body_frame(slide):
 def _replace_in_frame(tf, find, repl, regex):
     count = 0
     for para in tf.paragraphs:
+        para_count = 0
         for run in para.runs:
             if regex:
                 new, k = re.subn(find, repl, run.text)
@@ -225,15 +232,16 @@ def _replace_in_frame(tf, find, repl, regex):
                 k = run.text.count(find)
                 new = run.text.replace(find, repl)
             if k:
-                run.text, count = new, count + k
-        if not count and para.runs:  # match split across runs
+                run.text, para_count = new, para_count + k
+        if not para_count and para.runs:  # match split across runs
             full = "".join(r.text for r in para.runs)
             if (re.search(find, full) if regex else find in full):
                 para.runs[0].text = (re.sub(find, repl, full) if regex
                                      else full.replace(find, repl))
                 for r in para.runs[1:]:
                     r.text = ""
-                count += 1
+                para_count += 1
+        count += para_count
     return count
 
 def apply_op(prs, op, style):
@@ -245,8 +253,9 @@ def apply_op(prs, op, style):
     n = _resolve(op, titles)
     slide = prs.slides[n - 1] if n else None
     if kind == "add_slide":
-        at = op.get("at") or (op["after_slide"] + 1
-                              if op.get("after_slide") else len(prs.slides) + 1)
+        at = op.get("at") if op.get("at") is not None else \
+            (op["after_slide"] + 1 if op.get("after_slide") is not None
+             else len(prs.slides) + 1)
         new, events, limits = build_slide(prs, op.get("slide") or {}, style, at)
         _move_slide(prs, len(prs.slides) - 1, at - 1)
         return f"inserted at {at}: {events}" + (f" limits={limits}" if limits else "")
@@ -256,7 +265,7 @@ def apply_op(prs, op, style):
         del prs.slides._sldIdLst[n - 1]
         return f"deleted slide {n} ({titles[n-1]!r})"
     if kind == "duplicate_slide":
-        at = op.get("at", n + 1)
+        at = op.get("at") if op.get("at") is not None else n + 1
         _duplicate_slide(prs, n - 1)
         _move_slide(prs, len(prs.slides) - 1, at - 1)
         return (f"duplicated slide {n} to {at} "
@@ -306,7 +315,9 @@ def apply_op(prs, op, style):
             (ph.left, ph.top, ph.width, ph.height), style.get("min_size", 10))
         return f"{kind} {len(lines)} lines {events}"
     if kind == "set_notes":
-        tf = slide.notes_slide.placeholders[1].text_frame
+        tf = notes_text_frame(slide)
+        if tf is None:
+            raise ValueError(f"slide {n} has no notes placeholder")
         text = op.get("notes", "")
         tf.text = (tf.text + "\n" + text) if op.get("append") and tf.text else text
         return f"notes set ({len(tf.text)} chars)"
@@ -494,7 +505,26 @@ def self_test():
     try:
         from pptx import Presentation
     except ImportError:
-        print("SKIP self-test: python-pptx not installed")
+        # stdlib engine must pass the same core checks without python-pptx
+        from run_pipeline import edit_stdlib, generate_stdlib
+        from generate_pptx import DEMO_SPEC
+        with tempfile.TemporaryDirectory() as d:
+            src, out = os.path.join(d, "in.pptx"), os.path.join(d, "o.pptx")
+            generate_stdlib(DEMO_SPEC, src)
+            spec = {"style": DEMO_SPEC["style"], "ops": [
+                {"op_id": "a", "op": "replace_text",
+                 "title_contains": "背景与问题",
+                 "find": "催化剂", "replace": "新型催化剂"},
+                {"op_id": "b", "op": "set_title", "title_contains": "结论",
+                 "text": "结论与展望"}]}
+            log = edit_stdlib(src, spec, out)
+            assert log["status"] == "ok" and log["input_preserved"], log
+            bad = edit_stdlib(src, {"ops": [
+                {"op": "replace_text", "title_contains": "不存在",
+                 "find": "x", "replace": "y"}]}, os.path.join(d, "bad.pptx"))
+            assert bad["status"] == "aborted_preflight", bad
+        print("self-test OK (edit stdlib fallback: targeted replace/retitle, "
+              "bad target aborts instead of going global)")
         return 0
     from generate_pptx import DEMO_SPEC, generate
     with tempfile.TemporaryDirectory() as d:
@@ -568,16 +598,19 @@ def main():
         return self_test()
     if not (a.deck and a.spec and a.out):
         ap.error("--deck, --spec and --out required")
-    try:
-        import pptx  # noqa
-    except ImportError as e:
-        print(json.dumps({"mode": "unavailable",
-                          "limits": [f"python-pptx unavailable ({e}); "
-                                     "deck NOT edited"]}, ensure_ascii=False))
-        return 2
     spec = json.load(open(a.spec, encoding="utf-8"))
     try:
+        import pptx  # noqa
         log = edit(a.deck, spec, a.out, dry_run=a.dry_run)
+    except ImportError:
+        from run_pipeline import edit_stdlib
+        try:
+            log = edit_stdlib(a.deck, spec, a.out, dry_run=a.dry_run)
+        except Exception as e:
+            print(json.dumps({"status": "failed", "error": str(e),
+                              "note": "nothing saved; input untouched"},
+                             ensure_ascii=False))
+            return 1
     except Exception as e:
         print(json.dumps({"status": "failed", "error": str(e),
                           "note": "nothing saved; input untouched"},

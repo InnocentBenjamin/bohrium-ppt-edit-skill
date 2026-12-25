@@ -87,7 +87,24 @@ def self_test():
         from pptx import Presentation
         from pptx.util import Inches
     except ImportError:
-        print("SKIP self-test: python-pptx not installed (audit itself is stdlib)")
+        from run_pipeline import generate_stdlib
+        with tempfile.TemporaryDirectory() as d:
+            good = os.path.join(d, "good.pptx")
+            generate_stdlib({"style": {"body_font": "Microsoft YaHei",
+                                       "title_font": "Microsoft YaHei"},
+                             "slides": [{"layout": "title_content",
+                                         "title": "Results 结果",
+                                         "bullets": ["Short bullet 要点"]}]},
+                            good)
+            assert audit(good)["status"] == "ok", audit(good)
+            bad = os.path.join(d, "bad.pptx")
+            generate_stdlib({"style": {"body_font": "Microsoft YaHei"},
+                             "slides": [{"layout": "title_content",
+                                         "title": "Click to add title TODO",
+                                         "bullets": []}]}, bad)
+            r = audit(bad)
+            assert r["status"] == "errors" and len(r["errors"]) >= 1, r
+        print("self-test OK (audit stdlib deck: clean passes, residue flagged)")
         return 0
     with tempfile.TemporaryDirectory() as d:
         good = os.path.join(d, "good.pptx")

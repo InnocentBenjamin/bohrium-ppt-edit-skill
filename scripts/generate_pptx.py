@@ -18,7 +18,8 @@ Spec: {style:{title_font,body_font,title_color,body_color,accent_color,
   empty placeholders removed; footer + page numbers on content slides.
 Writes <out>.generate.json (per-slide events + limits).
 Usage: generate_pptx.py --spec spec.json --out deck.pptx [--template t.pptx]
-       | --self-test. Exit 2 = python-pptx missing (nothing written)."""
+       | --self-test. python-pptx missing -> pure stdlib OOXML engine
+(run_pipeline.generate_stdlib); never exit-2-and-give-up."""
 import argparse, json, os, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _common import build_slide, dump_json, refresh_footer
@@ -122,7 +123,15 @@ def self_test():
     try:
         from pptx import Presentation
     except ImportError:
-        print("SKIP self-test: python-pptx not installed")
+        from run_pipeline import generate_stdlib
+        from audit_pptx import audit
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "deck.pptx")
+            log = generate_stdlib(DEMO_SPEC, out)
+            assert log["slide_count"] == 9 and not log["limits"], log
+            r = audit(out, DEMO_SPEC)
+            assert r["status"] == "ok", r["errors"]
+        print("self-test OK (generate stdlib fallback: 9 slides, audit clean)")
         return 0
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "deck.pptx")
@@ -153,16 +162,19 @@ def main():
         return self_test()
     if not (a.spec and a.out):
         ap.error("--spec and --out required")
-    try:
-        import pptx  # noqa
-    except ImportError as e:
-        print(json.dumps({"mode": "unavailable",
-                          "limits": [f"python-pptx unavailable ({e}); "
-                                     "deck NOT generated"]}, ensure_ascii=False))
-        return 2
     spec = json.load(open(a.spec, encoding="utf-8"))
-    print(json.dumps(generate(spec, a.out, a.template),
-                     ensure_ascii=False, indent=2))
+    try:
+        try:
+            import pptx  # noqa
+            log = generate(spec, a.out, a.template)
+        except ImportError:
+            from run_pipeline import generate_stdlib
+            log = generate_stdlib(spec, a.out, a.template)
+    except Exception as e:
+        print(json.dumps({"status": "failed", "error": str(e)},
+                         ensure_ascii=False))
+        return 1
+    print(json.dumps(log, ensure_ascii=False, indent=2))
     return 0
 
 if __name__ == "__main__":
