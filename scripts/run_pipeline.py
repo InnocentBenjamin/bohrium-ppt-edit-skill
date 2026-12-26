@@ -68,7 +68,7 @@ def _para(text, font, size, color, bold=False, level=0, align=None, space_after=
     algn = f' algn="{align}"' if align else ""
     return (f'<a:p><a:pPr lvl="{level}"{algn}>'
             f'<a:lnSpc><a:spcPct val="110000"/></a:lnSpc>'
-            f'<a:spcAft><a:spcPts val="{space_after}"/></a:spcAft></a:pPr>'
+            f'<a:spcAft><a:spcPts val="{int(space_after * 100)}"/></a:spcAft></a:pPr>'
             f'<a:r>{_rpr(font, size, color, bold)}<a:t>{xesc(_clean(text))}</a:t></a:r>'
             f'<a:endParaRPr lang="zh-CN"/></a:p>')
 
@@ -377,7 +377,7 @@ def chart_xml(chart, style, embed_rid="rId1"):
         plot = (f'<c:lineChart><c:grouping val="standard"/>{"".join(sers)}'
                 f'<c:marker val="1"/><c:axId val="100000001"/>'
                 f'<c:axId val="100000002"/></c:lineChart>')
-        axes = _axes_xml(txpr, cross="l")
+        axes = _axes_xml(txpr, cross="b")
     else:
         bardir = "bar" if kind == "bar" else "col"
         plot = (f'<c:barChart><c:barDir val="{bardir}"/>'
@@ -1985,8 +1985,11 @@ def run_pipeline(inp, out_dir, spec_override=None, mode_arg="auto",
             spec["style"]["body_size"] = max(12, spec["style"].get("body_size", 18) - 3)
             spec["style"]["title_size"] = max(20, spec["style"].get("title_size", 28) - 3)
             try:
-                log = generate_stdlib(spec, out_pptx, template)
-                engine = "stdlib_ooxml"
+                if engine == "python_pptx":
+                    from generate_pptx import generate as _gen
+                    log = _gen(spec, out_pptx, template)
+                else:
+                    log = generate_stdlib(spec, out_pptx, template)
                 fixed += 1
             except Exception:
                 pass
