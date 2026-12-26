@@ -5,7 +5,7 @@ description: Generate a new academic PowerPoint deck from an outline/materials, 
 
 # Academic PPT Generation & Editing (v2, crash-proof)
 
-## One command (do this; nothing else is required)
+## Workflow (always write spec.json first — that is where quality comes from)
 
 ```bash
 mkdir -p /app/work /app/output
@@ -22,11 +22,35 @@ python3 /skills/weekly-skill/scripts/run_pipeline.py run \
 #    first, then the final result (case_id + every output_contract field).
 ```
 
-No spec? Still run step 3 without `--spec`: the pipeline auto-judges
-generate vs edit, extracts content from task/materials (generate) or derives
-explicit replace/delete ops (edit), and always delivers a contract-complete
-`result.json` (exit 0). A spec is how you get full quality; the no-spec path
-is the safety net, not the plan.
+Do NOT omit `--spec` as a shortcut: without a spec, a prose task yields a
+2-slide stub and most edit requests yield 0 ops — both exit 0 and look
+"done" while scoring near zero on content. The no-spec path exists only so
+a crash still delivers a contract-complete `result.json`; it is never the
+plan. If `result.json` shows `spec source: auto` or 0 ops applied, you
+skipped the real work — write the spec and re-run.
+
+## Content & visual quality (what the spec must contain)
+
+- Generate: match slide count to scope — a full academic talk is typically
+  8–12 slides: title → agenda → background/problem → method → results
+  (native chart and/or table from the given numbers) → discussion →
+  conclusion → references. Never pad with invented data; a shorter honest
+  deck beats a longer fabricated one.
+- ≤6 bullets/slide, each ≤ ~20 Chinese chars or ~12 English words; split
+  or use `two_content` instead of walls of text. Vary layouts
+  (section/chart/table/two_content) — do not repeat identical text slides.
+  Numbers that compare belong in a native chart; exact values in a table.
+- Style: restrained 3-color academic palette (`title_color` deep,
+  `accent_color` mid, `body_color` dark gray, e.g. 1F3864/2E75B6/262626);
+  keep one font family throughout. Short source line in `caption`, full
+  citation in `notes`, `references_slide:true` when sources exist.
+- Edit: read `inspect.json` (titles, tables, charts, shape names) and
+  `examples/edit_spec.json` before writing ops; one op per requested
+  change, targeted by `title_contains`. After the run, verify in
+  `diff.json`/`deck.pptx.edit.json` that EVERY requested change actually
+  applied (0 ops or empty changed list = failure, fix and re-run). If
+  LibreOffice is available, render to PDF/PNG and eyeball overlap,
+  clipping, chart axes and fonts before finishing.
 
 ## Spec schemas (examples/ has full samples)
 
@@ -39,11 +63,19 @@ is the safety net, not the plan.
   A given template .pptx in /input is built upon (its master/theme kept).
 - Edit: `{style:{...for new slides/footer}, ops:[{op_id, op, ...}]}`.
   Ops: add_slide{after_slide|at,slide} (after_slide:0 = front),
-  delete/duplicate/move_slide, replace_text{find,replace,slide?|
-  title_contains?,regex?}, set_title, set/append_bullets, set_notes{append?},
-  add_textbox, delete/move_shape{shape_name|text_contains}, set_font,
-  add/update_table{cells:[{row,col,value}]}, add/update_chart{categories,
-  series,title}, add_image, set_background, set_footer.
+  delete_slide, duplicate_slide{at?}, move_slide{to},
+  replace_text{find,replace,slide?|title_contains?,regex?},
+  set_title{text}, set_bullets/append_bullets{bullets},
+  set_notes{notes,append?}, add_textbox{text,left_in,top_in,width_in,
+  height_in,size?,color?,name?}, delete_shape/move_shape{shape_name|
+  text_contains,left_in?,top_in?,width_in?,height_in?},
+  set_font{font?,size?,color?,bold?,title_only?}, add_table{table{headers,
+  rows},top_in?}, update_table{table_index?,cells:[{row,col,value}]|rows},
+  add_chart{chart{type,categories,series,title},top_in?},
+  update_chart{chart_index?,categories,series,title},
+  add_image{image,left_in,top_in,width_in?}, set_background{color},
+  set_footer{footer,page_numbers}. All slide-targeting ops accept
+  `slide` (1-based) or `title_contains`.
   Target slides by `title_contains` (unique match required — a miss aborts
   preflight, it never falls back to editing every slide). Give every op an
   `op_id`: re-runs skip applied ops. Ops run sequentially; numbers shift
