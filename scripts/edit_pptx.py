@@ -79,20 +79,113 @@ def _resolve(op, titles):
         needle = target.get("title_contains", needle)
         target = None
     if needle:
+        needle = str(needle).strip()
         hits = [i + 1 for i, t in enumerate(titles) if needle in t]
+        if len(hits) != 1:  # exact miss/ambiguity: unique case-fold match
+            low = needle.casefold()
+            folded = [i + 1 for i, t in enumerate(titles)
+                      if low in t.casefold()]
+            if len(folded) == 1:
+                return folded[0]
         return hits[0] if len(hits) == 1 else None
-    if isinstance(target, int) and 1 <= target <= len(titles):
+    if isinstance(target, int) and not isinstance(target, bool) \
+            and 1 <= target <= len(titles):
         return target
     return None
+
+def _as_int(v):
+    """int for numeric strings / integral floats (spec type variants)."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float) and v.is_integer():
+        return int(v)
+    if isinstance(v, str) and re.fullmatch(r"[+-]?\d+", v.strip()):
+        return int(v.strip())
+    return None
+
+def _normalize_op(op):
+    """Coerce plausible spec type variants in place; return error or None.
+
+    Only rewrites values that would otherwise crash preflight/apply or
+    silently corrupt (bullets as one string -> one bullet per character):
+    numeric-string slide/at/to, bullets/notes as str/list, non-str text.
+    Correctly typed ops are untouched."""
+    if not isinstance(op, dict):
+        return f"op is not an object: {op!r}"
+    for k in ("slide", "from", "at", "after_slide", "to",
+              "table_index", "chart_index"):
+        if k in op and not isinstance(op[k], dict):
+            coerced = _as_int(op[k])
+            if coerced is not None:
+                op[k] = coerced
+    if isinstance(op.get("title_contains"), str):
+        op["title_contains"] = op["title_contains"].strip()
+    if isinstance(op.get("bullets"), str):
+        op["bullets"] = [op["bullets"]] if op["bullets"] else []
+    if isinstance(op.get("notes"), (list, tuple)):
+        op["notes"] = "\n".join(str(x) for x in op["notes"])
+    for k in ("find", "replace", "text"):
+        if op.get(k) is not None and not isinstance(op[k], str):
+            op[k] = str(op[k])
+    for cell in op.get("cells") if isinstance(op.get("cells"), list) else []:
+        if isinstance(cell, dict):
+            for k in ("row", "col"):
+                coerced = _as_int(cell.get(k))
+                if coerced is not None:
+                    cell[k] = coerced
+    slide_spec = op.get("slide")
+    if op.get("op") == "add_slide":
+        if isinstance(slide_spec, str):
+            op["slide"] = slide_spec = {"title": slide_spec}
+        if isinstance(slide_spec, dict) and \
+                isinstance(slide_spec.get("bullets"), str):
+            slide_spec["bullets"] = [slide_spec["bullets"]]
+    return None
+
+# Required payload per op: missing payload used to crash mid-apply (no deck
+# delivered at all) or silently blank title/bullets/notes. Preflight now
+# aborts with a clear error instead; explicit empty values stay allowed.
+_REQUIRED = {"add_table": "table", "add_chart": "chart",
+             "set_background": "color", "set_title": "text",
+             "set_bullets": "bullets", "append_bullets": "bullets",
+             "set_notes": "notes", "add_textbox": "text"}
 
 def preflight(ops, titles, applied):
     """Simulate titles/count; return (errors, plan). No mutation."""
     errors, plan, sim = [], [], list(titles)
     for i, op in enumerate(ops, 1):
-        kind = op.get("op")
+        norm_err = _normalize_op(op)
+        kind = op.get("op") if isinstance(op, dict) else None
         label = f"op{i} {kind}"
+        if norm_err:
+            errors.append(f"{label}: {norm_err}")
+            continue
         if kind not in KNOWN_OPS:
             errors.append(f"{label}: unknown op")
+            continue
+        if kind in _REQUIRED and op.get(_REQUIRED[kind]) is None:
+            errors.append(f"{label}: missing required "
+                          f"{_REQUIRED[kind]!r} payload")
+            continue
+        if kind in ("add_table", "add_chart") and not isinstance(
+                op.get(_REQUIRED[kind]), dict):
+            errors.append(f"{label}: {_REQUIRED[kind]!r} must be an object")
+            continue
+        if kind == "update_table" and not op.get("cells") \
+                and not op.get("rows"):
+            errors.append(f"{label}: missing required 'cells'/'rows' payload")
+            continue
+        if kind == "update_chart" and not op.get("series") \
+                and not op.get("categories") and not op.get("title"):
+            errors.append(f"{label}: missing required "
+                          f"'series'/'categories'/'title' payload")
+            continue
+        if kind in ("delete_shape", "move_shape") \
+                and not op.get("shape_name") and not op.get("text_contains"):
+            errors.append(f"{label}: missing required "
+                          f"'shape_name'/'text_contains' payload")
             continue
         if _is_applied(op, applied):
             plan.append(f"{label}: SKIP (op_id already applied)")
@@ -140,8 +233,21 @@ def preflight(ops, titles, applied):
             if not op.get("find"):
                 errors.append(f"{label}: find is empty")
                 continue
-            sim = [t.replace(op["find"], op.get("replace", ""))
-                   if not op.get("regex") else t for t in sim]
+            if op.get("regex"):
+                try:
+                    rx = re.compile(op["find"])
+                except re.error as e:
+                    errors.append(f"{label}: invalid regex: {e}")
+                    continue
+                sub = lambda t: rx.sub(op.get("replace", ""), t)
+            else:
+                sub = lambda t: t.replace(op["find"], op.get("replace", ""))
+            # simulate only where the op actually applies: a targeted
+            # replace must not rename other slides in the simulation
+            if n:
+                sim[n - 1] = sub(sim[n - 1])
+            else:
+                sim = [sub(t) for t in sim]
         slide_spec = op.get("slide") if isinstance(op.get("slide"), dict) else {}
         # add_slide carries its slide spec under "slide"; a dict target
         # {"title_contains":...} has no chart/image keys, so this is safe.
@@ -406,7 +512,9 @@ def apply_op(prs, op, style):
         idx = op.get("chart_index", 0)
         if idx >= len(charts):
             raise ValueError(f"slide {n} has {len(charts)} chart(s)")
-        charts[idx].replace_data(chart_data(op))
+        if op.get("series") or op.get("categories"):
+            charts[idx].replace_data(chart_data(op))
+        # title-only update must not wipe the chart data
         if op.get("title"):
             charts[idx].has_title = True
             charts[idx].chart_title.text_frame.text = op["title"]

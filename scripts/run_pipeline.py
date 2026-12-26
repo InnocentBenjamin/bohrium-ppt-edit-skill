@@ -1036,6 +1036,15 @@ def _update_chart_part(parts, cpart, op, style):
     cats = [str(c) for c in op.get("categories", [])]
     series = op.get("series", [])
     root = ET.fromstring(parts[cpart])
+    if not series and not cats:
+        # title-only update: retitle in place, never wipe the data
+        if op.get("title"):
+            t_el = root.find(f".//{q(C, 'title')}//{q(A, 't')}")
+            if t_el is not None:
+                t_el.text = str(op["title"])
+                parts[cpart] = (XML_DECL + ET.tostring(
+                    root, encoding="unicode")).encode()
+        return "chart title updated (data preserved)"
     sers = list(root.iter(q(C, "ser")))
     if len(sers) == len(series) and series:
         # in-place cache edit: chart type/formatting preserved
@@ -1767,11 +1776,12 @@ def derive_edit_ops(task_text):
     return ops
 
 EDIT_HINTS = re.compile(
-    r"修改|编辑|改一|改成|改为|更新|增删|删页|增页|加页|删除|替换|调整|"
+    r"修改|编辑|改一|改成|改为|改大|改小|更新|增删|删页|增页|加页|删除|删掉|删去|替换|调整|重做|"
+    r"(?:加|新增|新建|插入|补充|增加)一页|"
     r"已有|现有|原稿|原PPT|"
     r"edit|update|fix|revise|modify|replace|delete|remove|retitle|reorder|"
     r"existing\s+(?:deck|presentation|slides?)|this deck|"
-    r"(?:duplicate|move)\s+slide", re.I)
+    r"(?:duplicate|move|add|append|insert)\s+(?:a\s+|an\s+|one\s+)?slide", re.I)
 GEN_HINTS = re.compile(
     r"生成|制作|新建|创建|做一|做份|做个|撰写|create|generate|make|build|"
     r"new deck|new presentation", re.I)
@@ -1780,7 +1790,11 @@ GEN_HINTS = re.compile(
 # output file, so they must not veto an edit of an existing deck; a new
 # product as the object (生成一份发布会PPT/create a sales deck) still does.
 STRONG_GEN_HINTS = re.compile(
-    r"从零|从头开始|全新|重做|另起|重新(?:做|制作|生成|创建)|"
+    # 重新生成文件/最终版 is just producing the output; 重新生成一份PPT is
+    # still caught by the 生成…PPT patterns below. 重做标题/全新配色 edit
+    # part of an existing deck; only redoing the whole deck is strong.
+    r"从零|从头开始|全新(?:的)?(?:PPT|演示|汇报|deck|presentation)|"
+    r"重做(?:一份|一个|整个|全部|PPT|演示)|另起|重新(?:做|制作|创建)|新建(?!一页)|"
     r"另(?:做|制作|生成)一|"
     r"(?:生成|制作|创建)(?:一份|一个)(?!(?:最终|修订|修改|更新))"
     r"[^，。；,;]{0,14}?(?:PPT|演示文稿)(?!文件)|"
@@ -1809,6 +1823,10 @@ def decide_mode(mode_arg, spec, task_text, deck, template):
                         "(weak generate wording = output file)")
     if GEN_HINTS.search(task_text):
         return "generate", "generate wording in task"
+    if STRONG_GEN_HINTS.search(task_text):
+        # e.g. 重做整个PPT/从零开始 with no weak generate word: the strong
+        # from-scratch signal must not fall through to "deck -> edit"
+        return "generate", "strong from-scratch wording in task"
     if deck:
         return "edit", "existing deck present, no generate wording"
     return "generate", "no existing deck"
@@ -1879,6 +1897,30 @@ def run_pipeline(inp, out_dir, spec_override=None, mode_arg="auto",
             spec_src = os.path.basename(spec_path)
         except Exception as e:
             limits.append(f"spec unreadable ({spec_path}: {e}); "
+                          "falling back to task/material extraction")
+            spec = None
+    if spec is not None:
+        # Coerce plausible spec-shape variants that otherwise crash the
+        # pipeline (no deck at all) or silently corrupt (bullets as one
+        # string -> one bullet per character). Well-formed specs untouched.
+        if isinstance(spec, list):
+            spec = {"ops": spec} if spec and all(
+                isinstance(x, dict) and "op" in x for x in spec) \
+                else {"slides": spec}
+        if isinstance(spec, dict):
+            for key in ("ops", "slides"):
+                if isinstance(spec.get(key), dict):
+                    spec[key] = [spec[key]]
+            if isinstance(spec.get("slides"), list):
+                spec["slides"] = [
+                    {"title": s} if isinstance(s, str) else s
+                    for s in spec["slides"]]
+                for s in spec["slides"]:
+                    if isinstance(s, dict) and \
+                            isinstance(s.get("bullets"), str):
+                        s["bullets"] = [s["bullets"]] if s["bullets"] else []
+        else:
+            limits.append(f"spec is not an object ({type(spec).__name__}); "
                           "falling back to task/material extraction")
             spec = None
     # deck vs template classification
@@ -1982,7 +2024,28 @@ def run_pipeline(inp, out_dir, spec_override=None, mode_arg="auto",
             limits.append(f"primary edit failed ({type(e).__name__}: {e}); "
                           "retried with stdlib OOXML engine")
             engine = "stdlib_ooxml"
-            log = edit_stdlib(deck, spec, out_pptx)
+            try:
+                log = edit_stdlib(deck, spec, out_pptx)
+            except Exception as e2:
+                # Both engines failed mid-apply (bad payload, missing
+                # shape, out-of-range cell...). Deliver the input deck
+                # unchanged with partial status instead of no deck at
+                # all; limits tell the agent to fix the spec and re-run.
+                titles_before = [s.get("title", "") for s in
+                                 (inspect_info or {}).get("slides", [])]
+                shutil.copyfile(deck, out_pptx)
+                log = {"mode": "edit", "status": "failed_delivered_unchanged",
+                       "engine": engine, "input": deck,
+                       "slides_before": len(titles_before),
+                       "slides_after": len(titles_before),
+                       "titles_before": titles_before,
+                       "titles_after": titles_before,
+                       "plan": [], "preflight_errors": [], "ops": [],
+                       "limits": [f"edit failed in both engines "
+                                  f"({type(e2).__name__}: {e2}); deck "
+                                  "delivered UNCHANGED — fix the spec "
+                                  "per this error and re-run"],
+                       "input_preserved": True}
         if log.get("status") == "aborted_preflight":
             limits.append("edit preflight aborted, deck delivered unchanged: "
                           + "; ".join(log.get("preflight_errors", [])))
@@ -2321,6 +2384,42 @@ def self_test():
         _check_result(out4, fields)
         assert r4["mode"] == "edit" and r4["input_preserved"], r4["limits"]
         assert r4["slides_after"] == r4["slides_before"] == 9, r4
+        # --- spec-variant robustness: type variants apply, op failures
+        # deliver the deck unchanged (partial) instead of no deck at all ---
+        for text, want in (("给这份PPT加一页结论，生成最终版", "edit"),
+                           ("把结论页删掉，重新生成文件", "edit"),
+                           ("重做整个PPT，更新数据", "generate"),
+                           ("参考模板新建一份汇报，插入一页议程", "generate")):
+            got, _ = decide_mode("auto", None, text, "deck.pptx", None)
+            assert got == want, (text, got, want)
+        inp5, out5 = os.path.join(d, "in5"), os.path.join(d, "out5")
+        os.makedirs(inp5)
+        shutil.copyfile(deck, os.path.join(inp5, "deck.pptx"))
+        dump_json({"case_id": "case-G",
+                   "output_contract": {"fields": fields}},
+                  os.path.join(inp5, "case.json"))
+        open(os.path.join(inp5, "task.md"), "w", encoding="utf-8").write(
+            "修改已有PPT\n")
+        dump_json({"ops": [
+            {"op_id": "v1", "op": "add_slide", "after_slide": "1",
+             "slide": {"title": "变体页", "bullets": "一条要点"}},
+            {"op_id": "v2", "op": "set_bullets", "title_contains": " 结论 ",
+             "bullets": "只有一条要点"}]},
+            os.path.join(inp5, "spec.json"))
+        r5 = run_pipeline(inp5, out5)
+        _check_result(out5, fields)
+        assert r5["status"] == "ok" and r5["slides_after"] == 10, r5["limits"]
+        assert "变体页" in r5["titles_after"], r5["titles_after"]
+        out6 = os.path.join(d, "out6")
+        dump_json({"ops": [{"op_id": "bad", "op": "delete_shape",
+                            "title_contains": "结论",
+                            "shape_name": "不存在的形状"}]},
+                  os.path.join(inp5, "spec.json"))
+        r6 = run_pipeline(inp5, out6)
+        _check_result(out6, fields)
+        assert r6["status"] == "partial" and r6["slide_count"] == 9, r6
+        assert os.path.exists(os.path.join(out6, "deck.pptx")), r6
+        assert any("UNCHANGED" in x for x in r6["limits"]), r6["limits"]
     print("self-test OK (pipeline stdlib: generate 9 slides native chart/"
           "table/notes, edit targeted+diff+byte-identical untouched+"
           "idempotent, bad-target preflight abort, after_slide=0, "
