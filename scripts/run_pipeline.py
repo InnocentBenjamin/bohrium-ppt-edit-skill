@@ -1767,11 +1767,32 @@ def derive_edit_ops(task_text):
     return ops
 
 EDIT_HINTS = re.compile(
-    r"修改|编辑|改一|改成|改为|更新|增删|删除|替换|调整|已有|现有|原稿|"
-    r"edit|update|fix|revise|modify|replace|delete|remove", re.I)
+    r"修改|编辑|改一|改成|改为|更新|增删|删页|增页|加页|删除|替换|调整|"
+    r"已有|现有|原稿|原PPT|"
+    r"edit|update|fix|revise|modify|replace|delete|remove|retitle|reorder|"
+    r"existing\s+(?:deck|presentation|slides?)|this deck|"
+    r"(?:duplicate|move)\s+slide", re.I)
 GEN_HINTS = re.compile(
     r"生成|制作|新建|创建|做一|做份|做个|撰写|create|generate|make|build|"
     r"new deck|new presentation", re.I)
+# Strong from-scratch signals only. Weak generate words (生成最终版/做一下调整/
+# make the title bigger/create a revised copy) merely describe producing the
+# output file, so they must not veto an edit of an existing deck; a new
+# product as the object (生成一份发布会PPT/create a sales deck) still does.
+STRONG_GEN_HINTS = re.compile(
+    r"从零|从头开始|全新|重做|另起|重新(?:做|制作|生成|创建)|"
+    r"另(?:做|制作|生成)一|"
+    r"(?:生成|制作|创建)(?:一份|一个)(?!(?:最终|修订|修改|更新))"
+    r"[^，。；,;]{0,14}?(?:PPT|演示文稿)(?!文件)|"
+    r"(?:生成|制作|创建)(?!(?:一[份个]|最终|修订|修改|更新))"
+    r"[^，。；,;]{0,14}?(?:PPT|演示文稿)(?!文件)|"
+    r"(?:create|make|build)\s+(?:a\s+|an\s+)?(?:new\s+)?[\w-]+\s+"
+    r"(?:deck|presentation)|new\s+(?:deck|presentation)|"
+    r"from\s+scratch|brand[- ]new", re.I)
+# Template used as an instrument (按/套用模板…) vs as the edit target.
+TEMPLATE_AS_TOOL = re.compile(
+    r"(?:按|用|使用|套用|基于|根据|参照)[^，。；,;]{0,8}"
+    r"(?:模板|template|母版|master)|填入|填进|填充|套用", re.I)
 TEMPLATE_HINTS = ("template", "模板", "master", "母版", "theme", "样式")
 
 def decide_mode(mode_arg, spec, task_text, deck, template):
@@ -1782,8 +1803,10 @@ def decide_mode(mode_arg, spec, task_text, deck, template):
             return "edit", "spec has ops[]"
         if spec.get("slides") is not None or spec.get("title"):
             return "generate", "spec has slides[]/title"
-    if deck and EDIT_HINTS.search(task_text) and not GEN_HINTS.search(task_text):
-        return "edit", "existing deck + edit wording in task"
+    if deck and EDIT_HINTS.search(task_text) and \
+            not STRONG_GEN_HINTS.search(task_text):
+        return "edit", ("existing deck + edit wording in task "
+                        "(weak generate wording = output file)")
     if GEN_HINTS.search(task_text):
         return "generate", "generate wording in task"
     if deck:
@@ -1865,6 +1888,14 @@ def run_pipeline(inp, out_dir, spec_override=None, mode_arg="auto",
                                  for h in TEMPLATE_HINTS)), None)
     deck = deck_arg or next((p for p in pptxs if p != template), None)
     if deck is None and template and spec is not None and spec.get("ops"):
+        deck, template = template, None
+    elif deck is None and template and spec is None and \
+            EDIT_HINTS.search(task_text) and \
+            not GEN_HINTS.search(task_text) and \
+            not TEMPLATE_AS_TOOL.search(task_text):
+        # Sole .pptx merely named like a template (…样式/模板…) but the task
+        # edits it and never asks to generate: it is the deck, not a master.
+        # A slides spec or 套模板 wording keeps it a template (above/below).
         deck, template = template, None
     mode, mode_reason = decide_mode(mode_arg, spec, task_text, deck, template)
     if mode == "edit" and not deck:
@@ -2263,6 +2294,33 @@ def self_test():
         r3 = run_pipeline(inp3, out3)
         _check_result(out3, fields)
         assert r3["mode"] == "generate" and r3["slide_count"] >= 3, r3
+        # --- mode decision: weak generate wording must not veto an edit ---
+        for text, want in (
+                ("请修改已有PPT，做一下调整，生成最终版", "edit"),
+                ("基于提供的PPT制作修订版，更新数据", "edit"),
+                ("Edit the deck and make the title bigger, "
+                 "create a revised copy", "edit"),
+                ("Add a slide and create a chart in the existing deck",
+                 "edit"),
+                ("用模板生成一份新的PPT，修改配色", "generate"),
+                ("从零生成一份全新PPT，参考已有材料修改结构", "generate"),
+                ("参考这份PPT，增加市场分析章节，生成Q4汇报", "generate"),
+                ("create a sales deck and add a pricing slide", "generate"),
+                ("根据大纲生成学术汇报PPT", "generate")):
+            got, _ = decide_mode("auto", None, text, "deck.pptx", None)
+            assert got == want, (text, got, want)
+        # sole template-named .pptx + pure edit task (no spec) = the deck
+        inp4, out4 = os.path.join(d, "in4"), os.path.join(d, "out4")
+        os.makedirs(inp4)
+        shutil.copyfile(deck, os.path.join(inp4, "汇报模板.pptx"))
+        dump_json({"case_id": "case-F", "output_contract": {"fields": fields}},
+                  os.path.join(inp4, "case.json"))
+        open(os.path.join(inp4, "task.md"), "w", encoding="utf-8").write(
+            "修改已有PPT：把「催化剂」改为「新型催化剂」。\n")
+        r4 = run_pipeline(inp4, out4)
+        _check_result(out4, fields)
+        assert r4["mode"] == "edit" and r4["input_preserved"], r4["limits"]
+        assert r4["slides_after"] == r4["slides_before"] == 9, r4
     print("self-test OK (pipeline stdlib: generate 9 slides native chart/"
           "table/notes, edit targeted+diff+byte-identical untouched+"
           "idempotent, bad-target preflight abort, after_slide=0, "
